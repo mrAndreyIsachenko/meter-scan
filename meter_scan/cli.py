@@ -1,0 +1,297 @@
+"""Zero-dependency HTTP & DOM Agent Readiness scanner."""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from html.parser import HTMLParser
+
+AGENT_BOTS = ("GPTBot", "OAI-SearchBot", "ClaudeBot", "PerplexityBot")
+
+
+class _DOMInspector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title = ""
+        self._in_title = False
+        self._skip_depth = 0
+        self.landmarks = 0
+        self.headings = 0
+        self.links = 0
+        self.controls_total = 0
+        self.controls_labeled = 0
+        self.text_chars = 0
+        self._current_control: dict[str, str] | None = None
+        self._control_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        t = tag.lower()
+        if t in ("script", "style", "noscript"):
+            self._skip_depth += 1
+            return
+        if t == "title":
+            self._in_title = True
+        if t in ("main", "nav", "article", "section", "header", "footer") or attr_map.get("role") in (
+            "main",
+            "navigation",
+            "search",
+        ):
+            self.landmarks += 1
+        if t in ("h1", "h2", "h3"):
+            self.headings += 1
+        if t == "a" and attr_map.get("href"):
+            self.links += 1
+        if t in ("button", "input", "select", "textarea"):
+            input_type = attr_map.get("type", "text").lower()
+            if t == "input" and input_type == "hidden":
+                return
+            self.controls_total += 1
+            has_attr_label = bool(
+                attr_map.get("aria-label", "").strip()
+                or attr_map.get("name", "").strip()
+                or attr_map.get("placeholder", "").strip()
+                or attr_map.get("title", "").strip()
+                or (t == "input" and input_type in ("submit", "button") and attr_map.get("value", "").strip())
+            )
+            if t == "button":
+                self._current_control = {"labeled": "1" if has_attr_label else "0"}
+                self._control_text = []
+            elif has_attr_label:
+                self.controls_labeled += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript") and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if t == "title":
+            self._in_title = False
+        if t == "button" and self._current_control is not None:
+            has_text = bool("".join(self._control_text).strip())
+            if self._current_control["labeled"] == "1" or has_text:
+                self.controls_labeled += 1
+            self._current_control = None
+            self._control_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title += data
+        if self._current_control is not None:
+            self._control_text.append(data)
+        if self._skip_depth == 0:
+            self.text_chars += len(data.strip())
+
+
+@dataclass
+class ScanReport:
+    url: str
+    status_code: int
+    latency_ms: float
+    score: int
+    access_score: int
+    discovery_score: int
+    semantics_score: int
+    actionability_score: int
+    has_llms_txt: bool
+    has_sitemap: bool
+    blocked_bots: list[str] = field(default_factory=list)
+    findings: list[str] = field(default_factory=list)
+
+
+def _fetch(url: str, timeout: float) -> tuple[int, str]:
+    req = urllib.request.Request(url, headers={"User-Agent": "meter-scan/0.1 (+https://github.com/mrAndreyIsachenko/meter-scan)"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(512_000)
+            return resp.status, raw.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+    except urllib.error.URLError:
+        return 0, ""
+
+
+def _blocked_bots_from_robots(robots_txt: str) -> list[str]:
+    blocked: set[str] = set()
+    active_agents: list[str] = []
+    saw_rule = False
+    for raw_line in robots_txt.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        key, val = [p.strip() for p in line.split(":", 1)]
+        kl = key.lower()
+        if kl == "user-agent":
+            if saw_rule:
+                active_agents = []
+                saw_rule = False
+            active_agents.append(val)
+        elif kl == "disallow":
+            saw_rule = True
+            if val == "/":
+                for agent in active_agents:
+                    if agent == "*":
+                        blocked.update(AGENT_BOTS)
+                    else:
+                        for bot in AGENT_BOTS:
+                            if agent.lower() == bot.lower():
+                                blocked.add(bot)
+        elif kl == "allow":
+            saw_rule = True
+    return sorted(blocked)
+
+
+def scan_url(url: str, timeout: float = 8.0) -> ScanReport:
+    parsed = urllib.parse.urlparse(url if "://" in url else f"https://{url}")
+    base = f"{parsed.scheme}://{parsed.netloc}"
+    target = parsed.geturl()
+
+    t0 = time.monotonic()
+    status, body = _fetch(target, timeout=timeout)
+    latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+
+    robots_status, robots_txt = _fetch(f"{base}/robots.txt", timeout=timeout)
+    llms_status, llms_txt = _fetch(f"{base}/llms.txt", timeout=timeout)
+    sitemap_status, sitemap_xml = _fetch(f"{base}/sitemap.xml", timeout=timeout)
+
+    findings: list[str] = []
+    blocked = _blocked_bots_from_robots(robots_txt) if robots_status == 200 else []
+    access_score = max(0, 100 - 25 * len(blocked)) if status == 200 else 0
+    if blocked:
+        findings.append(f"robots.txt blocks AI user-agents: {', '.join(blocked)}")
+
+    has_llms = llms_status == 200 and len(llms_txt.strip()) >= 20
+    has_sitemap = (sitemap_status == 200 and "<urlset" in sitemap_xml.lower() or "<sitemapindex" in sitemap_xml.lower()) or (
+        "sitemap:" in robots_txt.lower()
+    )
+    discovery_score = (55 if has_llms else 0) + (45 if has_sitemap else 0)
+    if not has_llms:
+        findings.append("Missing /llms.txt machine-readable site index")
+    if not has_sitemap:
+        findings.append("Missing /sitemap.xml discovery index")
+
+    dom = _DOMInspector()
+    if body:
+        dom.feed(body)
+
+    if status != 200:
+        semantics_score = 0
+        actionability_score = 0
+        findings.append(f"Primary URL returned HTTP {status}")
+    else:
+        semantics_score = 0
+        if dom.title.strip():
+            semantics_score += 25
+        if dom.landmarks >= 1:
+            semantics_score += 30
+        else:
+            findings.append("No semantic landmarks (<main>, <nav>, <article>) detected")
+        if dom.headings >= 1:
+            semantics_score += 20
+        if dom.text_chars >= 160:
+            semantics_score += 25
+        else:
+            findings.append("Thin initial HTML text (<160 chars) — likely client-only JS shell")
+
+        if dom.controls_total == 0:
+            actionability_score = 85 if dom.links >= 1 else 40
+        else:
+            ratio = dom.controls_labeled / max(1, dom.controls_total)
+            actionability_score = int(round(100 * ratio))
+            if ratio < 1.0:
+                unlabeled = dom.controls_total - dom.controls_labeled
+                findings.append(f"{unlabeled}/{dom.controls_total} interactive controls lack accessible name/label")
+
+    overall = int(
+        round(
+            0.25 * access_score
+            + 0.20 * discovery_score
+            + 0.30 * semantics_score
+            + 0.25 * actionability_score
+        )
+    )
+    return ScanReport(
+        url=target,
+        status_code=status,
+        latency_ms=latency_ms,
+        score=overall,
+        access_score=access_score,
+        discovery_score=discovery_score,
+        semantics_score=semantics_score,
+        actionability_score=actionability_score,
+        has_llms_txt=has_llms,
+        has_sitemap=has_sitemap,
+        blocked_bots=blocked,
+        findings=findings,
+    )
+
+
+def _bar(val: int, width: int = 20) -> str:
+    filled = max(0, min(width, round(val / 100 * width)))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _render_html(report: ScanReport) -> str:
+    items = "".join(f"<li>{html.escape(f)}</li>" for f in report.findings) or "<li>No blockers found.</li>"
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<title>meter-scan report — {html.escape(report.url)}</title>"
+        "<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem;color:#111}"
+        "code{background:#f4f4f5;padding:2px 6px;border-radius:4px}</style></head><body>"
+        f"<h1>Agent Readiness: {report.score}/100</h1><p>Target: <code>{html.escape(report.url)}</code> "
+        f"(HTTP {report.status_code} · {report.latency_ms} ms)</p>"
+        f"<ul><li>Access: {report.access_score}/100</li><li>Discovery: {report.discovery_score}/100</li>"
+        f"<li>Semantics: {report.semantics_score}/100</li><li>Actionability: {report.actionability_score}/100</li></ul>"
+        f"<h2>Findings</h2><ul>{items}</ul></body></html>"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="meter",
+        description="Lighthouse-style Agent Web Readiness scanner.",
+    )
+    sub = parser.add_subparsers(dest="cmd")
+    scan_p = sub.add_parser("scan", help="Scan a URL for AI/browser-agent readiness.")
+    scan_p.add_argument("url", help="Target URL to audit (e.g. https://example.com)")
+    scan_p.add_argument("--timeout", type=float, default=8.0, help="HTTP timeout in seconds")
+    scan_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    scan_p.add_argument("--report-html", default=None, help="Optional HTML report output path")
+
+    args = parser.parse_args(argv)
+    if args.cmd != "scan":
+        parser.print_help()
+        return 0
+
+    report = scan_url(args.url, timeout=args.timeout)
+    if args.report_html:
+        with open(args.report_html, "w", encoding="utf-8") as fh:
+            fh.write(_render_html(report))
+
+    if args.json:
+        print(json.dumps(asdict(report), indent=2))
+        return 0 if report.status_code == 200 else 1
+
+    print(f"\nmeter-scan — {report.url} (HTTP {report.status_code} · {report.latency_ms} ms)\n")
+    print(f"  Overall Readiness    {report.score:3d}/100  {_bar(report.score)}")
+    print(f"  Bot Access           {report.access_score:3d}/100  {_bar(report.access_score)}")
+    print(f"  Agent Discovery      {report.discovery_score:3d}/100  {_bar(report.discovery_score)}")
+    print(f"  Semantic DOM         {report.semantics_score:3d}/100  {_bar(report.semantics_score)}")
+    print(f"  Control Labeling     {report.actionability_score:3d}/100  {_bar(report.actionability_score)}")
+    if report.findings:
+        print("\nFindings:")
+        for item in report.findings:
+            print(f"  - {item}")
+    print()
+    return 0 if report.status_code == 200 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
