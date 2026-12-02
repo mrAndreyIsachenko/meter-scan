@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meter-scan"
+version = "0.1.0"
+description = "Lighthouse-style Agent Web Readiness scanner: audits robots.txt AI policies, llms.txt, sitemaps, semantic DOM, and interactive affordances."
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Andrey Isachenko"}]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["ai-agents", "browser-agent", "web-readiness", "llms-txt", "accessibility", "lighthouse"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: Site Management",
+]
+
+[project.urls]
+Homepage = "https://github.com/mrAndreyIsachenko/meter-scan"
+Repository = "https://github.com/mrAndreyIsachenko/meter-scan"
+Issues = "https://github.com/mrAndreyIsachenko/meter-scan/issues"
+
+[project.scripts]
+meter = "meter_scan.cli:main"
+meter-scan = "meter_scan.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+packages = ["meter_scan"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
