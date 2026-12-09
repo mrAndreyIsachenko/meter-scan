@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -13,7 +14,15 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 
-AGENT_BOTS = ("GPTBot", "OAI-SearchBot", "ClaudeBot", "PerplexityBot")
+AGENT_BOTS = (
+    "GPTBot",
+    "OAI-SearchBot",
+    "ClaudeBot",
+    "PerplexityBot",
+    "Google-Extended",
+    "Applebot-Extended",
+    "CCBot",
+)
 
 
 class _DOMInspector(HTMLParser):
@@ -28,14 +37,30 @@ class _DOMInspector(HTMLParser):
         self.controls_total = 0
         self.controls_labeled = 0
         self.text_chars = 0
+        self.has_canonical = False
+        self.has_og_title = False
+        self.json_ld_blocks: list[str] = []
         self._current_control: dict[str, str] | None = None
         self._control_text: list[str] = []
+        self._capture_json_ld = False
+        self._json_ld_buffer: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         t = tag.lower()
+        if t == "link":
+            rel_tokens = attr_map.get("rel", "").lower().split()
+            if "canonical" in rel_tokens and attr_map.get("href", "").strip():
+                self.has_canonical = True
+        if t == "meta":
+            key = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
+            if key == "og:title" and attr_map.get("content", "").strip():
+                self.has_og_title = True
         if t in ("script", "style", "noscript"):
             self._skip_depth += 1
+            if t == "script" and attr_map.get("type", "").strip().lower() == "application/ld+json":
+                self._capture_json_ld = True
+                self._json_ld_buffer = []
             return
         if t == "title":
             self._in_title = True
@@ -71,6 +96,10 @@ class _DOMInspector(HTMLParser):
         t = tag.lower()
         if t in ("script", "style", "noscript") and self._skip_depth > 0:
             self._skip_depth -= 1
+            if t == "script" and self._capture_json_ld:
+                self.json_ld_blocks.append("".join(self._json_ld_buffer))
+                self._capture_json_ld = False
+                self._json_ld_buffer = []
             return
         if t == "title":
             self._in_title = False
@@ -86,6 +115,8 @@ class _DOMInspector(HTMLParser):
             self.title += data
         if self._current_control is not None:
             self._control_text.append(data)
+        if self._capture_json_ld:
+            self._json_ld_buffer.append(data)
         if self._skip_depth == 0:
             self.text_chars += len(data.strip())
 
@@ -104,13 +135,25 @@ class ScanReport:
     has_sitemap: bool
     blocked_bots: list[str] = field(default_factory=list)
     findings: list[str] = field(default_factory=list)
+    head_ok: bool = True
+    has_canonical: bool = False
+    has_json_ld: bool = False
+    html_bytes: int = 0
+    text_chars: int = 0
+    token_efficiency_ratio: float = 0.0
+    broken_discovery_links: list[str] = field(default_factory=list)
+    exposed_paths: list[str] = field(default_factory=list)
 
 
-def _fetch(url: str, timeout: float) -> tuple[int, str]:
-    req = urllib.request.Request(url, headers={"User-Agent": "meter-scan/0.1 (+https://github.com/mrAndreyIsachenko/meter-scan)"})
+def _fetch(url: str, timeout: float, method: str = "GET") -> tuple[int, str]:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "meter-scan/0.2 (+https://github.com/mrAndreyIsachenko/meter-scan)"},
+        method=method,
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(512_000)
+            raw = b"" if method.upper() == "HEAD" else resp.read(512_000)
             return resp.status, raw.decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         return exc.code, ""
@@ -148,7 +191,30 @@ def _blocked_bots_from_robots(robots_txt: str) -> list[str]:
     return sorted(blocked)
 
 
-def scan_url(url: str, timeout: float = 8.0) -> ScanReport:
+def _extract_discovery_links(llms_txt: str, sitemap_xml: str, limit: int) -> list[str]:
+    if limit <= 0:
+        return []
+    found: list[str] = []
+    for match in re.finditer(r"\[[^\]]*\]\(\s*([^)\s]+)\s*\)", llms_txt):
+        found.append(match.group(1))
+    for match in re.finditer(r"<loc>\s*([^<\s]+)\s*</loc>", sitemap_xml, flags=re.IGNORECASE):
+        found.append(match.group(1))
+    unique: list[str] = []
+    for link in found:
+        if link not in unique:
+            unique.append(link)
+    return unique[:limit]
+
+
+def scan_url(
+    url: str,
+    timeout: float = 8.0,
+    *,
+    check_head: bool = False,
+    verify_links: bool = False,
+    max_links: int = 5,
+    deny_exposed: list[str] | None = None,
+) -> ScanReport:
     parsed = urllib.parse.urlparse(url if "://" in url else f"https://{url}")
     base = f"{parsed.scheme}://{parsed.netloc}"
     target = parsed.geturl()
@@ -161,6 +227,7 @@ def scan_url(url: str, timeout: float = 8.0) -> ScanReport:
     llms_status, llms_txt = _fetch(f"{base}/llms.txt", timeout=timeout)
     sitemap_status, sitemap_xml = _fetch(f"{base}/sitemap.xml", timeout=timeout)
 
+    body_bytes = len(body.encode("utf-8"))
     findings: list[str] = []
     blocked = _blocked_bots_from_robots(robots_txt) if robots_status == 200 else []
     access_score = max(0, 100 - 25 * len(blocked)) if status == 200 else 0
@@ -180,6 +247,17 @@ def scan_url(url: str, timeout: float = 8.0) -> ScanReport:
     dom = _DOMInspector()
     if body:
         dom.feed(body)
+
+    has_json_ld = bool(dom.json_ld_blocks)
+    invalid_json_ld = False
+    for block in dom.json_ld_blocks:
+        try:
+            json.loads(block)
+        except (json.JSONDecodeError, ValueError):
+            invalid_json_ld = True
+
+    text_chars = dom.text_chars
+    token_efficiency_ratio = round(text_chars / max(1, body_bytes), 4)
 
     if status != 200:
         semantics_score = 0
@@ -209,6 +287,57 @@ def scan_url(url: str, timeout: float = 8.0) -> ScanReport:
                 unlabeled = dom.controls_total - dom.controls_labeled
                 findings.append(f"{unlabeled}/{dom.controls_total} interactive controls lack accessible name/label")
 
+    if invalid_json_ld:
+        semantics_score = max(0, semantics_score - 15)
+        findings.append("Invalid JSON-LD structured data block")
+
+    if body_bytes > 50_000 and token_efficiency_ratio < 0.03:
+        semantics_score = max(0, semantics_score - 15)
+        findings.append("Severe HTML token bloat (<3% signal-to-HTML ratio)")
+
+    head_ok = True
+    if check_head:
+        head_targets: list[tuple[str, str]] = [(parsed.path or "/", target)]
+        if robots_status == 200:
+            head_targets.append(("/robots.txt", f"{base}/robots.txt"))
+        if llms_status == 200:
+            head_targets.append(("/llms.txt", f"{base}/llms.txt"))
+        if sitemap_status == 200:
+            head_targets.append(("/sitemap.xml", f"{base}/sitemap.xml"))
+        for path, endpoint in head_targets:
+            code, _ = _fetch(endpoint, timeout=timeout, method="HEAD")
+            if code == 0 or code >= 400:
+                head_ok = False
+                access_score = max(0, access_score - 20)
+                findings.append(f"HTTP HEAD failed on {path} (HTTP {code})")
+
+    broken_discovery_links: list[str] = []
+    if verify_links:
+        local_hosts = {"localhost", "127.0.0.1", "::1"}
+        target_host = (parsed.hostname or "").lower()
+        for link in _extract_discovery_links(llms_txt, sitemap_xml, max_links):
+            resolved = urllib.parse.urljoin(f"{base}/", link)
+            link_host = (urllib.parse.urlparse(resolved).hostname or "").lower()
+            if target_host not in local_hosts and link_host in local_hosts:
+                broken_discovery_links.append(resolved)
+                discovery_score = max(0, discovery_score - 20)
+                findings.append(f"Discovery link targets a localhost host: {resolved}")
+                continue
+            code, _ = _fetch(resolved, timeout=timeout)
+            if code != 200:
+                broken_discovery_links.append(resolved)
+                discovery_score = max(0, discovery_score - 20)
+                findings.append(f"Broken discovery link (HTTP {code}): {resolved}")
+
+    exposed_paths: list[str] = []
+    if deny_exposed:
+        for raw_path in deny_exposed:
+            path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+            code, _ = _fetch(f"{base}{path}", timeout=timeout)
+            if code == 200:
+                exposed_paths.append(path)
+                findings.append(f"Sensitive path publicly exposed (HTTP 200): {path}")
+
     overall = int(
         round(
             0.25 * access_score
@@ -230,6 +359,14 @@ def scan_url(url: str, timeout: float = 8.0) -> ScanReport:
         has_sitemap=has_sitemap,
         blocked_bots=blocked,
         findings=findings,
+        head_ok=head_ok,
+        has_canonical=dom.has_canonical,
+        has_json_ld=has_json_ld,
+        html_bytes=body_bytes,
+        text_chars=text_chars,
+        token_efficiency_ratio=token_efficiency_ratio,
+        broken_discovery_links=broken_discovery_links,
+        exposed_paths=exposed_paths,
     )
 
 
@@ -264,20 +401,52 @@ def main(argv: list[str] | None = None) -> int:
     scan_p.add_argument("--timeout", type=float, default=8.0, help="HTTP timeout in seconds")
     scan_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     scan_p.add_argument("--report-html", default=None, help="Optional HTML report output path")
+    scan_p.add_argument("--check-head", action="store_true", help="Audit HTTP HEAD parity for crawlers")
+    scan_p.add_argument("--verify-links", action="store_true", help="Verify URLs inside /llms.txt and /sitemap.xml")
+    scan_p.add_argument("--max-links", type=int, default=5, help="Maximum discovery links to verify")
+    scan_p.add_argument(
+        "--deny-exposed",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Fail when PATH is publicly exposed with HTTP 200 (repeatable)",
+    )
+    scan_p.add_argument("--min-score", type=int, default=0, help="Fail when overall score is below this threshold")
+    scan_p.add_argument(
+        "--check-deploy",
+        action="store_true",
+        help="Deployment preset: HEAD audit, link verification, and minimum score 80",
+    )
 
     args = parser.parse_args(argv)
     if args.cmd != "scan":
         parser.print_help()
         return 0
 
-    report = scan_url(args.url, timeout=args.timeout)
+    check_head = args.check_head
+    verify_links = args.verify_links
+    min_score = args.min_score
+    if args.check_deploy:
+        check_head = True
+        verify_links = True
+        min_score = max(min_score, 80)
+
+    report = scan_url(
+        args.url,
+        timeout=args.timeout,
+        check_head=check_head,
+        verify_links=verify_links,
+        max_links=args.max_links,
+        deny_exposed=args.deny_exposed,
+    )
+    exit_code = 1 if report.status_code != 200 or report.score < min_score or bool(report.exposed_paths) else 0
     if args.report_html:
         with open(args.report_html, "w", encoding="utf-8") as fh:
             fh.write(_render_html(report))
 
     if args.json:
         print(json.dumps(asdict(report), indent=2))
-        return 0 if report.status_code == 200 else 1
+        return exit_code
 
     print(f"\nmeter-scan — {report.url} (HTTP {report.status_code} · {report.latency_ms} ms)\n")
     print(f"  Overall Readiness    {report.score:3d}/100  {_bar(report.score)}")
@@ -290,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         for item in report.findings:
             print(f"  - {item}")
     print()
-    return 0 if report.status_code == 200 else 1
+    return exit_code
 
 
 if __name__ == "__main__":
