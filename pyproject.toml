@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "meter-scan"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lighthouse-style Agent Web Readiness scanner: audits robots.txt AI policies, llms.txt, sitemaps, semantic DOM, and interactive affordances."
 readme = "README.md"
 license = {text = "MIT"}
