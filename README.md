@@ -20,6 +20,12 @@
 # Audit any site or documentation portal
 uvx --from meter-scan meter scan https://foundry.tenet-lab.org
 
+# Static MCP tool & JSON-Schema crash linter (cyclic $ref stack-overflow + broken inputSchema)
+uvx --from meter-scan meter mcp-lint tools.json --strict
+
+# 100% passive disclosure scope & ROI scorer (SECURITY.md, RFC 9116 security.txt, GitHub PVR, SPDX, $0-fee)
+uvx --from meter-scan meter scope mrAndreyIsachenko/tenet-lab --require-pvr --require-permissive-spdx
+
 # Strict CI / post-deploy gate (HEAD parity + discovery link verification + hidden /api/docs check)
 uvx --from meter-scan meter scan https://foundry.tenet-lab.org \
   --check-deploy \
@@ -39,13 +45,14 @@ meter-scan — https://foundry.tenet-lab.org (HTTP 200 · 214.6 ms)
 
 ---
 
-## What `meter scan` Audits (`v0.2.0`)
+## What `meter` Audits (`v0.3.0`)
 
-1. **Bot Access (`25%`) & `HTTP HEAD` Parity (`--check-head`):** Checks `robots.txt` rules across `GPTBot`, `OAI-SearchBot`, `ClaudeBot`, `PerplexityBot`, `Google-Extended`, `Applebot-Extended`, and `CCBot`, and catches ASGI/reverse-proxy routes returning `405` on `HEAD` while `GET` returns `200`.
-2. **Agent Discovery (`20%`) & Link Integrity (`--verify-links`):** Verifies `/llms.txt` and `/sitemap.xml` presence and resolves discovered links to catch dead `404` targets or leaked `localhost` URLs in production indexes.
+1. **Bot Access (`25%`) & `HTTP HEAD` Parity (`meter scan --check-head`):** Checks `robots.txt` rules across `GPTBot`, `OAI-SearchBot`, `ClaudeBot`, `PerplexityBot`, `Google-Extended`, `Applebot-Extended`, and `CCBot`, and catches ASGI/reverse-proxy routes returning `405` on `HEAD` while `GET` returns `200`.
+2. **Agent Discovery (`20%`) & Link Integrity (`meter scan --verify-links`):** Verifies `/llms.txt` and `/sitemap.xml` presence and resolves discovered links to catch dead `404` targets or leaked `localhost` URLs in production indexes.
 3. **Semantic DOM & Token Efficiency (`30%`):** Audits `<main>`/`<nav>`/`<article>` landmarks, heading hierarchy, `<link rel="canonical">`, `application/ld+json` (`JSON-LD` syntax validation), client-only empty JS shells, and `token_efficiency_ratio` (`clean_text_chars / html_bytes`).
-4. **Control Actionability (`25%`):** Measures the share of visible `<button>`, `<input>`, `<select>`, and `<textarea>` elements carrying deterministic `aria-label`, `name`, `placeholder`, or text affordances for browser agents.
-5. **Surface Hygiene & CI Exit Gates (`--deny-exposed`, `--min-score`, `--check-deploy`):** Fails with non-zero exit code if `--min-score` is missed or sensitive routes (`/api/docs`, `/.env`) return `HTTP 200`. Emits machine-readable `--json` or standalone `--report-html report.html`.
+4. **Control Actionability (`25%`) & Surface Hygiene (`--deny-exposed`, `--min-score`, `--check-deploy`):** Measures labeled interactive controls and fails when sensitive routes (`/api/docs`, `/.env`) return `HTTP 200`.
+5. **100% Passive Disclosure Scope & ROI Scorer (`meter scope`):** Zero vendor-server probes — parses `SECURITY.md`, RFC 9116 `security.txt` (`Expires`), GitHub `PVR`, permissive `SPDX` licenses (`SecGym` / Paper B eligibility), `Pay to Submit` fee blocks, and program `endDate`.
+6. **Static MCP Tool & JSON-Schema Linter (`meter mcp-lint`):** Catches direct and transitive `$ref` stack-overflow cycles (`mcp/go-sdk#1600`), dangling `#/...` pointers, malformed `list_tools()` / non-object root `inputSchema` crashes (`mcp/python-sdk#4149`), and unconstrained shell/path/SQL parameters.
 
 ---
 

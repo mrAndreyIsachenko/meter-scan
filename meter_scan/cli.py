@@ -14,6 +14,8 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 
+from meter_scan.analyzers import analyze_scope, lint_mcp_file
+
 AGENT_BOTS = (
     "GPTBot",
     "OAI-SearchBot",
@@ -394,6 +396,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="meter",
         description="Lighthouse-style Agent Web Readiness scanner.",
+        epilog="Part of the Sator Square CLI suite: meter-scan · retem-wire · tenet-lab · ereme-box · edere-eval",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = parser.add_subparsers(dest="cmd")
     scan_p = sub.add_parser("scan", help="Scan a URL for AI/browser-agent readiness.")
@@ -418,7 +422,77 @@ def main(argv: list[str] | None = None) -> int:
         help="Deployment preset: HEAD audit, link verification, and minimum score 80",
     )
 
+    scope_p = sub.add_parser("scope", help="Passive bug-bounty/SecGym scope analyzer.")
+    scope_p.add_argument("target", help="Local repo dir, catalog JSON path[#slug], or GitHub owner/repo")
+    scope_p.add_argument("--offline", action="store_true", help="Block GitHub REST API lookups")
+    scope_p.add_argument("--timeout", type=float, default=8.0, help="HTTP timeout in seconds")
+    scope_p.add_argument("--min-roi", type=int, default=0, help="Fail when ROI score is below this threshold")
+    scope_p.add_argument("--require-pvr", action="store_true", help="Fail unless GitHub PVR is enabled")
+    scope_p.add_argument("--require-permissive-spdx", action="store_true", help="Fail unless license is permissive")
+    scope_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    mcp_p = sub.add_parser("mcp-lint", help="Static MCP tool and JSON-Schema linter.")
+    mcp_p.add_argument("target", help="Schema/tools JSON file path, or '-' for stdin")
+    mcp_p.add_argument("--strict", action="store_true", help="Fail on warnings as well as errors")
+    mcp_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
     args = parser.parse_args(argv)
+    if args.cmd == "scope":
+        try:
+            scope_report = analyze_scope(args.target, offline=args.offline, timeout=args.timeout)
+        except (ValueError, OSError) as exc:
+            print(f"meter scope error: {exc}", file=sys.stderr)
+            return 2
+        failed = (
+            not scope_report.zero_fee_eligible
+            or scope_report.roi_score < args.min_roi
+            or (args.require_pvr and scope_report.pvr_enabled is not True)
+            or (args.require_permissive_spdx and not scope_report.permissive_spdx)
+        )
+        scope_exit = 1 if failed else 0
+        if args.json:
+            print(json.dumps(asdict(scope_report), indent=2))
+            return scope_exit
+        pvr_label = "unknown" if scope_report.pvr_enabled is None else ("enabled" if scope_report.pvr_enabled else "disabled")
+        print(f"\nmeter scope — {scope_report.target} ({scope_report.source_kind})\n")
+        print(f"  ROI Score            {scope_report.roi_score:3d}/100  {_bar(scope_report.roi_score)}")
+        print(f"  $0-Fee Eligible      {'yes' if scope_report.zero_fee_eligible else 'no'}")
+        print(f"  Paper B Eligible     {'yes' if scope_report.paper_b_eligible else 'no'}")
+        print(f"  Active               {'yes' if scope_report.active else 'no'}")
+        print(f"  Pay-to-Submit        {'yes' if scope_report.pay_to_submit else 'no'}")
+        print(f"  PVR                  {pvr_label}")
+        print(f"  SPDX                 {scope_report.spdx_license}{' (permissive)' if scope_report.permissive_spdx else ''}")
+        print(f"  Max Bounty           ${scope_report.max_bounty_usd}")
+        if scope_report.contacts:
+            print(f"  Contacts             {', '.join(scope_report.contacts)}")
+        if scope_report.findings:
+            print("\nFindings:")
+            for item in scope_report.findings:
+                print(f"  - {item}")
+        print()
+        return scope_exit
+    if args.cmd == "mcp-lint":
+        try:
+            lint_report = lint_mcp_file(args.target)
+        except OSError as exc:
+            print(f"meter mcp-lint error: {exc}", file=sys.stderr)
+            return 2
+        lint_exit = 1 if lint_report.error_count > 0 or (args.strict and lint_report.warning_count > 0) else 0
+        if args.json:
+            print(json.dumps(asdict(lint_report), indent=2))
+            return lint_exit
+        print(f"\nmeter mcp-lint — {args.target}\n")
+        print(f"  Valid          {'yes' if lint_report.valid else 'no'}")
+        print(f"  Tools          {lint_report.tool_count}")
+        print(f"  Errors         {lint_report.error_count}")
+        print(f"  Warnings       {lint_report.warning_count}")
+        if lint_report.errors or lint_report.warnings:
+            print("\nIssues:")
+            for issue in lint_report.errors + lint_report.warnings:
+                tool_note = f" [{issue.tool}]" if issue.tool else ""
+                print(f"  [{issue.severity}] {issue.code}{tool_note} at {issue.path}: {issue.message}")
+        print()
+        return lint_exit
     if args.cmd != "scan":
         parser.print_help()
         return 0
