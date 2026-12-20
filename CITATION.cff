@@ -10,7 +10,7 @@ authors:
     orcid: "https://orcid.org/0009-0008-0461-4954"
 repository-code: "https://github.com/mrAndreyIsachenko/meter-scan"
 url: "https://tenet-lab.org"
-license: Apache-2.0
+license: MIT
 version: 0.2.0
 date-released: "2026-12-11"
 references:
