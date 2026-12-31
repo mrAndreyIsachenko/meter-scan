@@ -13,8 +13,9 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
+from pathlib import Path
 
-from meter_scan.analyzers import analyze_scope, lint_mcp_file
+from meter_scan.analyzers import MatrixReport, analyze_scope, evaluate_readiness_matrix, lint_mcp_file
 
 AGENT_BOTS = (
     "GPTBot",
@@ -392,6 +393,83 @@ def _render_html(report: ScanReport) -> str:
     )
 
 
+def _render_matrix_html(report: MatrixReport) -> str:
+    def badge_label(status: str) -> str:
+        return "N/A" if status == "na" else status.upper()
+
+    sections: list[str] = []
+    for dim in report.dimensions:
+        rows: list[str] = []
+        for criterion in dim.criteria:
+            rem_html = ""
+            if criterion.remediation_cmd and criterion.status in ("fail", "warn"):
+                rem_html = (
+                    "<div class='rem'><code>"
+                    + html.escape(criterion.remediation_cmd)
+                    + "</code></div>"
+                )
+            rows.append(
+                "<tr>"
+                f"<td><span class='badge badge-{html.escape(criterion.status)}'>"
+                f"{html.escape(badge_label(criterion.status))}</span></td>"
+                f"<td><strong>{html.escape(criterion.title)}</strong>"
+                f"<div class='detail'>{html.escape(criterion.detail)}</div>{rem_html}</td>"
+                f"<td class='pts'>{criterion.points}/{criterion.max_points}</td>"
+                "</tr>"
+            )
+        dim_badge = html.escape(badge_label(dim.status))
+        sections.append(
+            f"<section class='dim'><h2>{html.escape(dim.title)} "
+            f"<span class='badge badge-{html.escape(dim.status)}'>{dim_badge}</span> "
+            f"<span class='dimscore'>{dim.score}/{dim.max_score}</span></h2>"
+            + ("<table>" + "".join(rows) + "</table>")
+            + "</section>"
+        )
+
+    if report.remediation_commands:
+        remediation_html = "".join(
+            f"<pre><code>{html.escape(cmd)}</code></pre>" for cmd in report.remediation_commands
+        )
+    else:
+        remediation_html = "<p>No remediation required.</p>"
+
+    targets: list[str] = []
+    if report.repo_target:
+        targets.append(f"Repo: <code>{html.escape(report.repo_target)}</code>")
+    if report.mcp_target:
+        targets.append(f"MCP: <code>{html.escape(report.mcp_target)}</code>")
+    if report.url_target:
+        targets.append(f"URL: <code>{html.escape(report.url_target)}</code>")
+    target_line = " &middot; ".join(targets) if targets else "Host-only audit"
+
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<title>meter matrix report — {report.overall_score}/100 (Grade {html.escape(report.grade)})</title>"
+        "<style>"
+        "body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#111}"
+        "code{background:#f4f4f5;padding:2px 6px;border-radius:4px}"
+        ".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:.75rem;font-weight:700;color:#fff}"
+        ".badge-pass{background:#15803d}.badge-warn{background:#b45309}.badge-fail{background:#b91c1c}.badge-na{background:#52525b}"
+        ".dim{margin:1.5rem 0;border-top:1px solid #e4e4e7;padding-top:1rem}"
+        "table{width:100%;border-collapse:collapse}td{padding:.45rem .3rem;vertical-align:top;border-bottom:1px solid #f4f4f5}"
+        "td.pts{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}"
+        ".detail{font-size:.9rem;color:#3f3f46;margin-top:.2rem}.rem{margin-top:.35rem}"
+        ".dimscore{font-size:.9rem;color:#52525b;font-weight:400}"
+        ".summary{display:flex;gap:1.5rem;align-items:baseline;flex-wrap:wrap}"
+        "pre{background:#f4f4f5;padding:.6rem .8rem;border-radius:6px;overflow-x:auto}"
+        "</style></head><body>"
+        f"<h1>Readiness Matrix: {report.overall_score}/100 (Grade {html.escape(report.grade)})</h1>"
+        f"<p>{target_line} &middot; Sandbox: <code>{html.escape(report.sandbox_backend)}</code></p>"
+        f"<div class='summary'><span>Failures: <strong>{report.fail_count}</strong></span>"
+        f"<span>Warnings: <strong>{report.warn_count}</strong></span>"
+        f"<span>Schema: <code>{html.escape(report.schema)}</code></span></div>"
+        + "".join(sections)
+        + "<section class='dim'><h2>Remediation Commands</h2>"
+        + remediation_html
+        + "</section></body></html>"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="meter",
@@ -435,6 +513,23 @@ def main(argv: list[str] | None = None) -> int:
     mcp_p.add_argument("target", help="Schema/tools JSON file path, or '-' for stdin")
     mcp_p.add_argument("--strict", action="store_true", help="Fail on warnings as well as errors")
     mcp_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    matrix_p = sub.add_parser("matrix", help="Unified readiness matrix across sandbox, MCP, repo, and web.")
+    matrix_p.add_argument("--repo", default=None, help="Local repository directory to audit")
+    matrix_p.add_argument("--mcp", default=None, help="MCP schema/tools JSON file to lint")
+    matrix_p.add_argument("--url", default=None, help="Web URL to scan")
+    matrix_p.add_argument(
+        "--deny-exposed",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Fail when PATH is publicly exposed with HTTP 200 (repeatable)",
+    )
+    matrix_p.add_argument("--timeout", type=float, default=8.0, help="HTTP timeout in seconds")
+    matrix_p.add_argument("--min-score", type=int, default=0, help="Fail when overall score is below this threshold")
+    matrix_p.add_argument("--strict", action="store_true", help="Require score >= 80 and zero failures/warnings")
+    matrix_p.add_argument("--report-html", default=None, help="Optional HTML report output path")
+    matrix_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     args = parser.parse_args(argv)
     if args.cmd == "scope":
@@ -493,6 +588,72 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  [{issue.severity}] {issue.code}{tool_note} at {issue.path}: {issue.message}")
         print()
         return lint_exit
+    if args.cmd == "matrix":
+        repo_dir: Path | None = None
+        mcp_path: Path | None = None
+        if args.repo is not None:
+            repo_dir = Path(args.repo)
+            if not repo_dir.is_dir():
+                print(f"meter matrix error: --repo path does not exist or is not a directory: {args.repo}", file=sys.stderr)
+                return 2
+        if args.mcp is not None:
+            mcp_path = Path(args.mcp)
+            if not mcp_path.exists():
+                print(f"meter matrix error: --mcp path does not exist: {args.mcp}", file=sys.stderr)
+                return 2
+        deny_exposed = args.deny_exposed if args.deny_exposed is not None else [".env", ".git/config"]
+        web_report = None
+        if args.url:
+            web_report = scan_url(
+                args.url,
+                timeout=args.timeout,
+                check_head=True,
+                verify_links=True,
+                deny_exposed=deny_exposed,
+            )
+        matrix_report = evaluate_readiness_matrix(
+            repo_dir=repo_dir,
+            mcp_path=mcp_path,
+            web_report=web_report,
+            url_target=args.url,
+        )
+        if args.report_html:
+            with open(args.report_html, "w", encoding="utf-8") as fh:
+                fh.write(_render_matrix_html(matrix_report))
+        min_score = args.min_score
+        if args.strict:
+            min_score = max(min_score, 80)
+        failed = matrix_report.overall_score < min_score or (
+            args.strict and (matrix_report.fail_count > 0 or matrix_report.warn_count > 0)
+        )
+        matrix_exit = 1 if failed else 0
+        if args.json:
+            print(json.dumps(asdict(matrix_report), indent=2))
+            return matrix_exit
+        print(
+            f"\nmeter matrix — overall {matrix_report.overall_score}/100 "
+            f"(grade {matrix_report.grade}, sandbox {matrix_report.sandbox_backend})\n"
+        )
+        for dim in matrix_report.dimensions:
+            if not dim.applicable:
+                print(f"  {dim.title:<28} N/A (not applicable)")
+                continue
+            pct = round(dim.score / dim.max_score * 100) if dim.max_score else 0
+            print(f"  {dim.title:<28} {dim.score:3d}/{dim.max_score:<3d} {_bar(pct)} [{dim.status.upper()}]")
+            for criterion in dim.criteria:
+                label = "N/A" if criterion.status == "na" else criterion.status.upper()
+                print(
+                    f"    [{label}] {criterion.title} "
+                    f"({criterion.points}/{criterion.max_points}) — {criterion.detail}"
+                )
+        print("\nRemediation Commands:")
+        if matrix_report.remediation_commands:
+            for cmd in matrix_report.remediation_commands:
+                print(f"  {cmd}")
+        else:
+            print("  none")
+        print()
+        return matrix_exit
     if args.cmd != "scan":
         parser.print_help()
         return 0
