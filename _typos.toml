@@ -1,0 +1,5 @@
+[files]
+extend-exclude = ["build/**", "dist/**"]
+
+[default.extend-words]
+exclud = "exclud"

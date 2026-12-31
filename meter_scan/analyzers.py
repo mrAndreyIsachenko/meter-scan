@@ -1,6 +1,16 @@
 """Passive bug-bounty scope analyzer and static MCP schema linter."""
 from __future__ import annotations
-import base64, datetime, json, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+import base64
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 PERMISSIVE_SPDX = frozenset({"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Unlicense", "CC0-1.0"})
@@ -328,7 +338,7 @@ def probe_host_sandbox(sandbox_backend_override: str | None = None) -> str:
     if sys.platform == "darwin":
         cmd = ["sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1.0)
+            proc = subprocess.run(cmd, capture_output=True, timeout=1.0)
         except (OSError, subprocess.SubprocessError):
             return "none"
         if proc.returncode == 0:
@@ -343,7 +353,7 @@ def probe_host_sandbox(sandbox_backend_override: str | None = None) -> str:
             "--tmpfs", "/tmp", "--unshare-pid", "--die-with-parent", "--", "/bin/true",
         ]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1.0)
+            proc = subprocess.run(cmd, capture_output=True, timeout=1.0)
         except (OSError, subprocess.SubprocessError):
             return "none"
         return "bwrap" if proc.returncode == 0 else "none"
