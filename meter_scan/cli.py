@@ -41,7 +41,7 @@ class _DOMInspector(HTMLParser):
         self.controls_labeled = 0
         self.text_chars = 0
         self.has_canonical = False
-        self.has_og_title = False
+        self.has_og_title = False  # unref: ignore[unused-attribute]
         self.json_ld_blocks: list[str] = []
         self._current_control: dict[str, str] | None = None
         self._control_text: list[str] = []
