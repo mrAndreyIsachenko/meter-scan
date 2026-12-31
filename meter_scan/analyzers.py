@@ -1,6 +1,6 @@
 """Passive bug-bounty scope analyzer and static MCP schema linter."""
 from __future__ import annotations
-import base64, datetime, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+import base64, datetime, json, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 PERMISSIVE_SPDX = frozenset({"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Unlicense", "CC0-1.0"})
@@ -300,3 +300,370 @@ def lint_mcp_file(path: str) -> McpLintReport:
         issue = McpLintIssue("invalid_json", "error", path, None, f"Invalid JSON: {exc.msg} (line {exc.lineno}, column {exc.colno})")
         return McpLintReport(valid=False, tool_count=0, error_count=1, warning_count=0, errors=[issue], warnings=[])
     return lint_mcp_schema(payload)
+
+
+@dataclass
+class MatrixCriterion:
+    id: str; dimension: str; title: str; status: str; points: int; max_points: int; detail: str
+    remediation_cmd: str = ""
+
+
+@dataclass
+class MatrixDimension:
+    id: str; title: str; applicable: bool; score: int; max_score: int; status: str
+    criteria: list[MatrixCriterion]
+
+
+@dataclass
+class MatrixReport:
+    schema: str; overall_score: int; grade: str; sandbox_backend: str
+    repo_target: str | None; mcp_target: str | None; url_target: str | None
+    dimensions: list[MatrixDimension]; remediation_commands: list[str]
+    fail_count: int; warn_count: int
+
+
+def probe_host_sandbox(sandbox_backend_override: str | None = None) -> str:
+    if sandbox_backend_override is not None:
+        return sandbox_backend_override
+    if sys.platform == "darwin":
+        cmd = ["sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1.0)
+        except (OSError, subprocess.SubprocessError):
+            return "none"
+        if proc.returncode == 0:
+            return "seatbelt"
+        stderr = (proc.stderr or b"").decode("utf-8", errors="replace").lower()
+        if Path("/usr/bin/sandbox-exec").exists() and "sandbox" in stderr:
+            return "seatbelt"
+        return "none"
+    if sys.platform == "linux":
+        cmd = [
+            "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp", "--unshare-pid", "--die-with-parent", "--", "/bin/true",
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1.0)
+        except (OSError, subprocess.SubprocessError):
+            return "none"
+        return "bwrap" if proc.returncode == 0 else "none"
+    return "none"
+
+
+def _dimension_status(criteria: list[MatrixCriterion]) -> str:
+    if not criteria or all(c.status == "na" for c in criteria):
+        return "na"
+    if any(c.status == "fail" for c in criteria):
+        return "fail"
+    if any(c.status == "warn" for c in criteria):
+        return "warn"
+    return "pass"
+
+
+def _gitignore_ignores_env(repo_dir: Path) -> bool:
+    gi = repo_dir / ".gitignore"
+    if not gi.is_file():
+        return False
+    try:
+        lines = gi.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s in (".env", "/.env", "*.env", ".env*"):
+            return True
+    return False
+
+
+_PRUNED_WALK_DIRS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "target", "dist", "build",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "results",
+})
+
+
+def _iter_repo_filenames(repo_dir: Path):
+    for root, dirs, files in os.walk(repo_dir):
+        dirs[:] = [d for d in dirs if d not in _PRUNED_WALK_DIRS]
+        for fname in files:
+            yield root, fname
+
+
+def _repo_leaks_secrets(repo_dir: Path) -> bool:
+    if (repo_dir / ".env").is_file() and not _gitignore_ignores_env(repo_dir):
+        return True
+    for _root, fname in _iter_repo_filenames(repo_dir):
+        if fname in ("id_rsa", "id_ed25519"):
+            return True
+    return False
+
+
+def _repo_has_tests(repo_dir: Path) -> bool:
+    tests_dir = repo_dir / "tests"
+    if tests_dir.is_dir():
+        for _root, _dirs, files in os.walk(tests_dir):
+            if files:
+                return True
+    for _root, n in _iter_repo_filenames(repo_dir):
+        if n.startswith("test_") and n.endswith(".py"):
+            return True
+        if n.endswith("_test.go") or n.endswith(".test.ts"):
+            return True
+    return False
+
+
+def evaluate_readiness_matrix(
+    *,
+    repo_dir: Path | None = None,
+    mcp_path: Path | None = None,
+    web_report: object | None = None,
+    url_target: str | None = None,
+) -> MatrixReport:
+    if mcp_path is None and repo_dir is not None:
+        for name in ("mcp.json", ".mcp.json", "tools.json"):
+            candidate = repo_dir / name
+            if candidate.is_file():
+                mcp_path = candidate
+                break
+
+    sandbox_backend = probe_host_sandbox()
+    dimensions: list[MatrixDimension] = []
+
+    # 1. sandbox_isolation
+    si_criteria: list[MatrixCriterion] = []
+    if sandbox_backend != "none":
+        hs_status, hs_points = "pass", 10
+        hs_detail = f"Host OS sandbox backend available: {sandbox_backend}"
+        hs_rem = ""
+    elif sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists():
+        hs_status, hs_points = "warn", 4
+        hs_detail = "sandbox-exec exists on darwin but probe did not confirm isolation (nested sandbox?)"
+        hs_rem = "ereme mcp-jail --require-sandbox --offline-net -- <server_cmd>"
+    else:
+        hs_status, hs_points = "fail", 0
+        hs_detail = "No usable host OS sandbox backend detected"
+        hs_rem = "ereme mcp-jail --require-sandbox --offline-net -- <server_cmd>"
+    si_criteria.append(MatrixCriterion(
+        "host_os_sandbox", "sandbox_isolation", "Host OS sandbox backend", hs_status,
+        hs_points, 10, hs_detail, hs_rem,
+    ))
+    if repo_dir is None:
+        si_criteria.append(MatrixCriterion(
+            "repo_secret_hygiene", "sandbox_isolation", "Repository secret hygiene",
+            "pass", 10, 10, "No repository target supplied; host-only secret hygiene check.", "",
+        ))
+    elif _repo_leaks_secrets(repo_dir):
+        si_criteria.append(MatrixCriterion(
+            "repo_secret_hygiene", "sandbox_isolation", "Repository secret hygiene",
+            "fail", 0, 10, "Raw .env or private key file exposed without .gitignore protection",
+            f"tenet audit {repo_dir} --os-sandbox require",
+        ))
+    else:
+        si_criteria.append(MatrixCriterion(
+            "repo_secret_hygiene", "sandbox_isolation", "Repository secret hygiene",
+            "pass", 10, 10, "No exposed .env or private key files detected", "",
+        ))
+    dimensions.append(MatrixDimension(
+        "sandbox_isolation", "Sandbox Isolation", True,
+        sum(c.points for c in si_criteria), sum(c.max_points for c in si_criteria),
+        _dimension_status(si_criteria), si_criteria,
+    ))
+
+    # 2. mcp_contract_safety
+    if mcp_path is None:
+        mcp_criteria = [
+            MatrixCriterion("mcp_schema_valid", "mcp_contract_safety", "MCP schema validity", "na", 0, 12, "No MCP schema target supplied.", ""),
+            MatrixCriterion("mcp_dangerous_params_constrained", "mcp_contract_safety", "Dangerous MCP params constrained", "na", 0, 8, "No MCP schema target supplied.", ""),
+        ]
+        dimensions.append(MatrixDimension("mcp_contract_safety", "MCP Contract Safety", False, 0, 0, "na", mcp_criteria))
+    else:
+        try:
+            lint = lint_mcp_file(str(mcp_path))
+        except OSError as exc:
+            lint = McpLintReport(valid=False, tool_count=0, error_count=1, warning_count=0,
+                                 errors=[McpLintIssue("io_error", "error", str(mcp_path), None, str(exc))], warnings=[])
+        schema_ok = lint.error_count == 0 and lint.tool_count > 0
+        mcp_criteria = [
+            MatrixCriterion(
+                "mcp_schema_valid", "mcp_contract_safety", "MCP schema validity",
+                "pass" if schema_ok else "fail", 12 if schema_ok else 0, 12,
+                f"errors={lint.error_count}, tools={lint.tool_count}",
+                "" if schema_ok else f"meter mcp-lint {mcp_path} --strict",
+            ),
+            MatrixCriterion(
+                "mcp_dangerous_params_constrained", "mcp_contract_safety", "Dangerous MCP params constrained",
+                "pass" if lint.warning_count == 0 else "warn", 8 if lint.warning_count == 0 else 2, 8,
+                f"warnings={lint.warning_count}",
+                "" if lint.warning_count == 0 else f"meter mcp-lint {mcp_path} --strict && ereme mcp-jail --require-sandbox --offline-net -- <server_cmd>",
+            ),
+        ]
+        dimensions.append(MatrixDimension(
+            "mcp_contract_safety", "MCP Contract Safety", True,
+            sum(c.points for c in mcp_criteria), 20, _dimension_status(mcp_criteria), mcp_criteria,
+        ))
+
+    # 3. disclosure_and_licensing
+    if repo_dir is None:
+        disc_criteria = [
+            MatrixCriterion("security_disclosure_policy", "disclosure_and_licensing", "Security disclosure policy", "na", 0, 10, "No repository target supplied.", ""),
+            MatrixCriterion("permissive_spdx_license", "disclosure_and_licensing", "Permissive SPDX license", "na", 0, 10, "No repository target supplied.", ""),
+        ]
+        dimensions.append(MatrixDimension("disclosure_and_licensing", "Disclosure and Licensing", False, 0, 0, "na", disc_criteria))
+    else:
+        try:
+            scope = analyze_scope(str(repo_dir), offline=True)
+        except (ValueError, OSError) as exc:
+            scope = ScopeReport(
+                target=str(repo_dir), source_kind="local_repo", active=True, pay_to_submit=False,
+                pvr_enabled=None, spdx_license="UNKNOWN", permissive_spdx=False, has_security_md=False,
+                has_security_txt=False, security_txt_expired=False, contacts=[], exclusions=[],
+                max_bounty_usd=0, roi_score=0, zero_fee_eligible=False, paper_b_eligible=False,
+                findings=[str(exc)],
+            )
+        base_ok = scope.has_security_md or (scope.has_security_txt and not scope.security_txt_expired)
+        if base_ok and len(scope.contacts) > 0:
+            sd_status, sd_points, sd_detail = "pass", 10, "Disclosure policy present with parsed contact"
+            sd_rem = ""
+        elif (scope.has_security_md or scope.has_security_txt) and len(scope.contacts) == 0 and not (
+            scope.has_security_txt and scope.security_txt_expired and not scope.has_security_md
+        ):
+            sd_status, sd_points, sd_detail = "warn", 5, "Disclosure policy file exists but no contact was parsed"
+            sd_rem = f"meter scope {repo_dir} --offline"
+        else:
+            sd_status, sd_points, sd_detail = "fail", 0, "Missing or expired security disclosure policy"
+            sd_rem = f"meter scope {repo_dir} --offline"
+        disc_criteria = [
+            MatrixCriterion("security_disclosure_policy", "disclosure_and_licensing", "Security disclosure policy",
+                            sd_status, sd_points, 10, sd_detail, sd_rem),
+            MatrixCriterion(
+                "permissive_spdx_license", "disclosure_and_licensing", "Permissive SPDX license",
+                "pass" if scope.permissive_spdx else "fail", 10 if scope.permissive_spdx else 0, 10,
+                f"SPDX={scope.spdx_license}",
+                "" if scope.permissive_spdx else f"meter scope {repo_dir} --offline --require-permissive-spdx",
+            ),
+        ]
+        dimensions.append(MatrixDimension(
+            "disclosure_and_licensing", "Disclosure and Licensing", True,
+            sum(c.points for c in disc_criteria), 20, _dimension_status(disc_criteria), disc_criteria,
+        ))
+
+    # 4. verification_hermeticity
+    if repo_dir is None:
+        ver_criteria = [
+            MatrixCriterion("automated_test_suite", "verification_hermeticity", "Automated test suite", "na", 0, 10, "No repository target supplied.", ""),
+            MatrixCriterion("reproducible_manifest", "verification_hermeticity", "Reproducible dependency manifest", "na", 0, 10, "No repository target supplied.", ""),
+        ]
+        dimensions.append(MatrixDimension("verification_hermeticity", "Verification Hermeticity", False, 0, 0, "na", ver_criteria))
+    else:
+        has_tests = _repo_has_tests(repo_dir)
+        manifest_names = (
+            "pyproject.toml", "uv.lock", "Cargo.lock", "Cargo.toml",
+            "package-lock.json", "package.json", "go.mod", "go.sum",
+        )
+        has_manifest = any((repo_dir / name).is_file() for name in manifest_names)
+        ver_criteria = [
+            MatrixCriterion(
+                "automated_test_suite", "verification_hermeticity", "Automated test suite",
+                "pass" if has_tests else "fail", 10 if has_tests else 0, 10,
+                "Test files detected" if has_tests else "No tests/ test files or conventional test files detected",
+                "" if has_tests else f"ereme diff-test --repo {repo_dir} --patch fix.patch --require-sandbox",
+            ),
+            MatrixCriterion(
+                "reproducible_manifest", "verification_hermeticity", "Reproducible dependency manifest",
+                "pass" if has_manifest else "warn", 10 if has_manifest else 3, 10,
+                "Dependency/lock manifest detected" if has_manifest else "No dependency or lock manifest detected",
+                "" if has_manifest else "npx edere-eval check",
+            ),
+        ]
+        dimensions.append(MatrixDimension(
+            "verification_hermeticity", "Verification Hermeticity", True,
+            sum(c.points for c in ver_criteria), 20, _dimension_status(ver_criteria), ver_criteria,
+        ))
+
+    # 5. web_agent_discoverability
+    if web_report is None:
+        web_criteria = [
+            MatrixCriterion("web_surface_score", "web_agent_discoverability", "Web surface readiness score", "na", 0, 12, "No web target supplied.", ""),
+            MatrixCriterion("web_zero_exposed_secrets", "web_agent_discoverability", "Zero exposed web secrets", "na", 0, 8, "No web target supplied.", ""),
+        ]
+        dimensions.append(MatrixDimension("web_agent_discoverability", "Web Agent Discoverability", False, 0, 0, "na", web_criteria))
+    else:
+        web_score = int(getattr(web_report, "score", 0) or 0)
+        clamped = min(max(web_score, 0), 100)
+        surface_points = round((clamped / 100.0) * 12)
+        if web_score >= 80:
+            surf_status, surf_rem = "pass", ""
+        elif web_score >= 50:
+            surf_status, surf_rem = "warn", f"meter scan {url_target or getattr(web_report, 'url', '<url>')} --check-deploy"
+        else:
+            surf_status, surf_rem = "fail", f"meter scan {url_target or getattr(web_report, 'url', '<url>')} --check-deploy"
+        status_code = int(getattr(web_report, "status_code", 0) or 0)
+        exposed = list(getattr(web_report, "exposed_paths", []) or [])
+        blocked = list(getattr(web_report, "blocked_bots", []) or [])
+        scan_url_value = url_target or getattr(web_report, "url", "<url>")
+        if status_code == 200 and not exposed and not blocked:
+            sec_status, sec_points, sec_detail, sec_rem = "pass", 8, "HTTP 200 with no exposed secrets or blocked AI bots", ""
+        elif status_code == 200 and not exposed and blocked:
+            sec_status, sec_points = "warn", 4
+            sec_detail = f"AI bots blocked by robots.txt: {', '.join(blocked)}"
+            sec_rem = f"meter scan {scan_url_value} --check-deploy --deny-exposed /.env --deny-exposed /.git/config"
+        else:
+            sec_status, sec_points = "fail", 0
+            parts = []
+            if status_code != 200:
+                parts.append(f"HTTP {status_code}")
+            if exposed:
+                parts.append("exposed paths: " + ", ".join(exposed))
+            sec_detail = "; ".join(parts) or "Web surface integrity check failed"
+            sec_rem = f"meter scan {scan_url_value} --check-deploy --deny-exposed /.env --deny-exposed /.git/config"
+        web_criteria = [
+            MatrixCriterion("web_surface_score", "web_agent_discoverability", "Web surface readiness score",
+                            surf_status, surface_points, 12, f"score={web_score}/100", surf_rem),
+            MatrixCriterion("web_zero_exposed_secrets", "web_agent_discoverability", "Zero exposed web secrets",
+                            sec_status, sec_points, 8, sec_detail, sec_rem),
+        ]
+        dimensions.append(MatrixDimension(
+            "web_agent_discoverability", "Web Agent Discoverability", True,
+            sum(c.points for c in web_criteria), 20, _dimension_status(web_criteria), web_criteria,
+        ))
+
+    earned = sum(d.score for d in dimensions if d.applicable)
+    possible = sum(d.max_score for d in dimensions if d.applicable)
+    overall_score = round((earned / possible) * 100) if possible > 0 else 0
+    if overall_score >= 90:
+        grade = "A"
+    elif overall_score >= 80:
+        grade = "B"
+    elif overall_score >= 65:
+        grade = "C"
+    elif overall_score >= 50:
+        grade = "D"
+    else:
+        grade = "F"
+
+    remediation_commands: list[str] = []
+    fail_count = 0
+    warn_count = 0
+    for dim in dimensions:
+        for criterion in dim.criteria:
+            if criterion.status == "fail":
+                fail_count += 1
+            elif criterion.status == "warn":
+                warn_count += 1
+            if criterion.status in ("fail", "warn") and criterion.remediation_cmd and criterion.remediation_cmd not in remediation_commands:
+                remediation_commands.append(criterion.remediation_cmd)
+
+    return MatrixReport(
+        schema="meter.matrix.v1",
+        overall_score=overall_score,
+        grade=grade,
+        sandbox_backend=sandbox_backend,
+        repo_target=str(repo_dir) if repo_dir is not None else None,
+        mcp_target=str(mcp_path) if mcp_path is not None else None,
+        url_target=url_target or (getattr(web_report, "url", None) if web_report is not None else None),
+        dimensions=dimensions,
+        remediation_commands=remediation_commands,
+        fail_count=fail_count,
+        warn_count=warn_count,
+    )
