@@ -11,7 +11,7 @@ authors:
 repository-code: "https://github.com/mrAndreyIsachenko/meter-scan"
 url: "https://tenet-lab.org"
 license: MIT
-version: 0.3.0
+version: 0.4.0
 date-released: "2026-12-20"
 references:
   - type: software
